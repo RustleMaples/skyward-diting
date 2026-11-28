@@ -11,6 +11,32 @@ const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
 const PT_INTERP: u32 = 3;
 
+/// Non-A/B describes the partition layout, not the init generation. A newer
+/// recovery may keep its main rc under /system even on a fixed-partition device.
+/// Keep the existing root-rc behavior when present; do not invent a second rc.
+pub fn import_legacy_rc(rd: &mut Ramdisk, import: &str) -> Result<()> {
+    let path = ["init.rc", "system/etc/init/hw/init.rc"]
+        .into_iter()
+        .find(|path| rd.find(path).is_some())
+        .context("non-A/B recovery has neither init.rc nor system/etc/init/hw/init.rc")?;
+    let entry = rd.find(path).expect("the selected init script exists");
+    anyhow::ensure!(entry.mode & 0o170000 == 0o100000,
+        "recovery init script /{path} is not a regular file");
+    let text = std::str::from_utf8(&entry.data)
+        .with_context(|| format!("/{path} is not UTF-8 text"))?;
+    let target = format!("/{import}");
+    let imported = text.lines().any(|line| {
+        let words: Vec<_> = line.split('#').next().unwrap_or_default()
+            .split_whitespace().collect();
+        words == ["import", target.as_str()]
+    });
+    if !imported {
+        let changed = format!("import {target}\n{text}").into_bytes();
+        rd.replace(path, changed)?;
+    }
+    Ok(())
+}
+
 /// Ensure scripts can execute `/system/bin/sh`, using only a shell already in
 /// the stock ramdisk or a caller-provided static ARM64 ELF.
 pub fn install_shell(rd: &mut Ramdisk, shell: Option<Vec<u8>>) -> Result<()> {
@@ -112,7 +138,13 @@ pub fn install_adbd(rd: &mut Ramdisk, binary: Vec<u8>) -> Result<String> {
 }
 
 fn validate_static_adbd(data: &[u8]) -> Result<()> {
-    let invalid = || anyhow::anyhow!("--adbd ELF is truncated or overflows");
+    validate_static_program(data, "--adbd")
+}
+
+/// Shared structural check for imported tools that must survive unmounting
+/// system and vendor. It validates ELF layout, not program semantics.
+pub(crate) fn validate_static_program(data: &[u8], option: &str) -> Result<()> {
+    let invalid = || anyhow::anyhow!("{option} ELF is truncated or overflows");
     let u16_at = |at: usize| -> Result<u16> {
         Ok(u16::from_le_bytes(data.get(at..at + 2).ok_or_else(invalid)?.try_into()?))
     };
@@ -122,45 +154,45 @@ fn validate_static_adbd(data: &[u8]) -> Result<()> {
     let u64_at = |at: usize| -> Result<u64> {
         Ok(u64::from_le_bytes(data.get(at..at + 8).ok_or_else(invalid)?.try_into()?))
     };
-    anyhow::ensure!(data.len() >= 64 && &data[..4] == b"\x7fELF", "--adbd requires an ELF64 executable");
+    anyhow::ensure!(data.len() >= 64 && &data[..4] == b"\x7fELF", "{option} requires an ELF64 executable");
     anyhow::ensure!(data[4] == ELFCLASS64 && data[5] == ELFDATA2LSB && data[6] == 1 && u32_at(20)? == 1,
-        "--adbd requires a little-endian ELF64 version 1");
+        "{option} requires a little-endian ELF64 version 1");
     anyhow::ensure!(matches!(u16_at(16)?, ET_EXEC | ET_DYN) && u16_at(18)? == EM_AARCH64 && u16_at(52)? == 64,
-        "--adbd requires an AArch64 ET_EXEC or static PIE executable");
+        "{option} requires an AArch64 ET_EXEC or static PIE executable");
     let phoff = usize::try_from(u64_at(32)?)?;
     let size = usize::from(u16_at(54)?);
     let count = usize::from(u16_at(56)?);
-    anyhow::ensure!(phoff >= 64 && size == 56 && count > 0 && count < 0xffff, "--adbd invalid program-header table");
+    anyhow::ensure!(phoff >= 64 && size == 56 && count > 0 && count < 0xffff, "{option} invalid program-header table");
     let end = phoff.checked_add(size.checked_mul(count).ok_or_else(invalid)?).ok_or_else(invalid)?;
-    anyhow::ensure!(end <= data.len(), "--adbd program headers are outside the file");
+    anyhow::ensure!(end <= data.len(), "{option} program headers are outside the file");
     let entry = u64_at(24)?;
     let mut executable_entry = false;
     for at in (phoff..end).step_by(size) {
         let kind = u32_at(at)?;
-        anyhow::ensure!(kind != PT_INTERP, "--adbd has PT_INTERP; a static executable is required");
+        anyhow::ensure!(kind != PT_INTERP, "{option} has PT_INTERP; a static executable is required");
         let offset = usize::try_from(u64_at(at + 8)?)?;
         let filesz = usize::try_from(u64_at(at + 32)?)?;
         let file_end = offset.checked_add(filesz).ok_or_else(invalid)?;
-        anyhow::ensure!(file_end <= data.len(), "--adbd segment is outside the file");
+        anyhow::ensure!(file_end <= data.len(), "{option} segment is outside the file");
         if kind == 1 {
             let start = u64_at(at + 16)?;
             let limit = start.checked_add(filesz as u64).ok_or_else(invalid)?;
-            anyhow::ensure!(u64_at(at + 40)? >= filesz as u64, "--adbd PT_LOAD memory size is too small");
+            anyhow::ensure!(u64_at(at + 40)? >= filesz as u64, "{option} PT_LOAD memory size is too small");
             executable_entry |= u32_at(at + 4)? & 1 != 0 && entry >= start && entry < limit;
         }
         if kind == 2 {
-            anyhow::ensure!(filesz >= 16 && filesz % 16 == 0, "--adbd invalid PT_DYNAMIC size");
+            anyhow::ensure!(filesz >= 16 && filesz % 16 == 0, "{option} invalid PT_DYNAMIC size");
             let mut terminated = false;
             for item in (offset..file_end).step_by(16) {
                 let tag = u64_at(item)?;
                 if tag == 0 { terminated = true; break; }
                 anyhow::ensure!(!matches!(tag, 1 | 0x7fff_fffd | 0x7fff_ffff),
-                    "--adbd has DT_NEEDED/DT_AUXILIARY/DT_FILTER shared-library dependencies");
+                    "{option} has DT_NEEDED/DT_AUXILIARY/DT_FILTER shared-library dependencies");
             }
-            anyhow::ensure!(terminated, "--adbd unterminated PT_DYNAMIC");
+            anyhow::ensure!(terminated, "{option} unterminated PT_DYNAMIC");
         }
     }
-    anyhow::ensure!(entry != 0 && executable_entry, "--adbd entry point is not in a file-backed executable PT_LOAD");
+    anyhow::ensure!(entry != 0 && executable_entry, "{option} entry point is not in a file-backed executable PT_LOAD");
     Ok(())
 }
 
@@ -222,6 +254,57 @@ pub fn trust_adb_key(rd: &mut Ramdisk, key: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_mtp_import_supports_both_init_locations_and_is_idempotent() {
+        for path in ["init.rc", "system/etc/init/hw/init.rc"] {
+            let mut rd = Ramdisk { entries: Vec::new() };
+            rd.add(path, 0o644, b"on init\n    start recovery\n".to_vec()).unwrap();
+            import_legacy_rc(&mut rd, "skyward-mtp.rc").unwrap();
+            let expected = b"import /skyward-mtp.rc\non init\n    start recovery\n";
+            assert_eq!(rd.find(path).unwrap().data, expected);
+            import_legacy_rc(&mut rd, "skyward-mtp.rc").unwrap();
+            assert_eq!(rd.find(path).unwrap().data, expected);
+            if path != "init.rc" { assert!(rd.find("init.rc").is_none()); }
+        }
+    }
+
+    #[test]
+    fn legacy_mtp_import_keeps_root_init_precedence() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        for path in ["init.rc", "system/etc/init/hw/init.rc"] {
+            rd.add(path, 0o644, b"on init\n".to_vec()).unwrap();
+        }
+        import_legacy_rc(&mut rd, "skyward-mtp.rc").unwrap();
+        assert!(rd.find("init.rc").unwrap().data.starts_with(b"import /skyward-mtp.rc\n"));
+        assert_eq!(rd.find("system/etc/init/hw/init.rc").unwrap().data, b"on init\n");
+    }
+
+    #[test]
+    fn legacy_mtp_import_checks_exact_directives() {
+        for text in ["# import /skyward-mtp.rc\n", "import /skyward-mtp.rc.backup\n"] {
+            let mut rd = Ramdisk { entries: Vec::new() };
+            rd.add("init.rc", 0o644, text.as_bytes().to_vec()).unwrap();
+            import_legacy_rc(&mut rd, "skyward-mtp.rc").unwrap();
+            assert_eq!(rd.find("init.rc").unwrap().data,
+                format!("import /skyward-mtp.rc\n{text}").into_bytes());
+        }
+        let mut rd = Ramdisk { entries: Vec::new() };
+        let text = b"import  /skyward-mtp.rc # already imported\n";
+        rd.add("init.rc", 0o644, text.to_vec()).unwrap();
+        import_legacy_rc(&mut rd, "skyward-mtp.rc").unwrap();
+        assert_eq!(rd.find("init.rc").unwrap().data, text);
+    }
+
+    #[test]
+    fn legacy_mtp_import_rejects_missing_or_invalid_main_script() {
+        let mut rd = Ramdisk { entries: Vec::new() };
+        assert!(import_legacy_rc(&mut rd, "skyward-mtp.rc").unwrap_err().to_string()
+            .contains("neither init.rc nor system/etc/init/hw/init.rc"));
+        rd.add("system/etc/init/hw/init.rc", 0o644, vec![0xff]).unwrap();
+        assert!(import_legacy_rc(&mut rd, "skyward-mtp.rc").unwrap_err().to_string()
+            .contains("not UTF-8 text"));
+    }
 
     fn stock(path: &str) -> Ramdisk {
         let mut rd = Ramdisk {

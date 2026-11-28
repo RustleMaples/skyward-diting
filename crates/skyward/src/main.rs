@@ -9,8 +9,12 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "android")]
 mod backup;
+#[cfg(any(target_os = "android", test))]
+mod bundles;
 #[cfg(target_os = "android")]
 mod decrypt;
+#[cfg(any(target_os = "android", test))]
+mod directory;
 #[cfg(target_os = "android")]
 mod firmware;
 #[cfg(target_os = "android")]
@@ -19,6 +23,8 @@ mod filework;
 mod haptics;
 #[cfg(target_os = "android")]
 mod input;
+#[cfg(any(target_os = "android", test))]
+mod interpreter;
 #[cfg(any(target_os = "android", test))]
 mod install_mounts;
 #[cfg(target_os = "android")]
@@ -129,6 +135,14 @@ enum Cmd {
         #[arg(long, default_value = "/skyward/device.toml")]
         config: String,
     },
+    /// Internal one-shot helper: only open the specified read-only loop.
+    #[cfg(target_os = "android")]
+    #[command(hide = true)]
+    ApexLoop {
+        file: PathBuf,
+        offset: u64,
+        length: u64,
+    },
     /// Print what the installed system's partitions say to do to use the
     /// phone's keys, in order, and do none of it. A build of the hardware
     /// the phone's init names as the phone starts is named first where it
@@ -169,7 +183,8 @@ enum Cmd {
     },
     /// Set the system clock from the RTC and the offset Android keeps on
     /// persist, as the recovery does when it starts, and print the time in
-    /// China, the first of the time zones the settings offer.
+    /// China, whose zone the clock keeps until the installed system's is
+    /// known or another is chosen.
     #[cfg(target_os = "android")]
     Clock,
     /// Say whether a service has registered with the phone's service
@@ -275,6 +290,10 @@ fn main() -> Result<()> {
         Cmd::Recovery => recovery(),
         Cmd::Reboot { target } => {
             let p = Power::parse(&target).ok_or_else(|| anyhow!("unknown target {target:?}"))?;
+            if p == Power::Fastboot && skyward_config::ramdisk::in_recovery() {
+                let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+                anyhow::ensure!(cfg.recovery.fastbootd, "userspace fastboot is disabled by this device configuration");
+            }
             skyward_sys::power(p)
         }
         Cmd::Bcb => {
@@ -351,7 +370,8 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Clock => {
             let ms = skyward_sys::clock::set_from_rtc()?;
-            println!("{}", skyward_ui::fmt::datetime(skyward_ui::Lang::En, (ms / 1000) as i64, 0));
+            let china = skyward_ui::app::listed(skyward_ui::app::FIRST_ZONE).context("the first zone is one listed")?;
+            println!("{}", skyward_ui::fmt::datetime(skyward_ui::Lang::En, (ms / 1000) as i64, skyward_ui::fmt::rules(china)));
             Ok(())
         }
         #[cfg(target_os = "android")]
@@ -420,7 +440,7 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "android")]
         Cmd::Logs { out } => {
-            let folder = ui::export_logs(true, true, &out, 0)?;
+            let folder = ui::export_logs(true, true, &out, &skyward_ui::fmt::TimeZone::UTC)?;
             println!("Logs saved to {}", folder.display());
             Ok(())
         }
@@ -430,6 +450,11 @@ fn main() -> Result<()> {
             for row in ui::read_mounts(&cfg.services)? {
                 println!("{} {} mounted={} holders={:?}", row.base, row.point, row.mounted, row.holders);
             }
+            Ok(())
+        }
+        #[cfg(target_os = "android")]
+        Cmd::ApexLoop { file, offset, length } => {
+            println!("{}", skyward_block::loopdev::attach(&file, offset, length)?.display());
             Ok(())
         }
         #[cfg(target_os = "android")]
@@ -455,7 +480,7 @@ fn main() -> Result<()> {
             let mut closed = opening.closed;
             let asked = closed.iter().find(|c| !c.made_up).map(|c| c.user);
             if let (Some(credential), Some(user)) = (&credential, asked) {
-                closed = decrypt::with_key_service(|service| data::unlock(service, &closed, user, credential.as_bytes())).map_err(anyhow::Error::msg)?;
+                closed = decrypt::unlock_data(&closed, user, credential.as_bytes()).map_err(anyhow::Error::msg)?;
             }
             for c in &closed {
                 match &c.why {
@@ -533,10 +558,15 @@ fn lp(super_dev: &Path, slot: Option<u32>) -> Result<()> {
     Ok(())
 }
 
+/// The folders of the module sources the configuration lists, in the
+/// order a module is looked for in them.
+fn module_folders(cfg: &DeviceConfig) -> Result<Vec<PathBuf>> {
+    cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect()
+}
+
 /// Load `names` from the module sources the configuration lists.
 fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
-    let dirs = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
-    skyward_modules::load(&dirs, names)
+    skyward_modules::load(&module_folders(cfg)?, names)
 }
 
 /// Start the recovery's own logd where it needs libraries of the installed
@@ -558,6 +588,8 @@ fn bring_up(cfg: &DeviceConfig, slot: Option<skyward_vab::Slot>, found: Result<k
         Some(slot) => skyward_info::installed_props(slot)?,
         None => skyward_info::legacy_installed_props()?,
     };
+    let legacy_fde = cfg.recovery.legacy_fde && !cfg.device.ab
+        && props.get("ro.build.version.sdk").is_some_and(|sdk| sdk == "28");
     if let Err(e) = adopt_installed_version(&props, cfg.recovery.legacy_version.as_ref()) {
         if slot.is_some() { return Err(e); }
         skyward_sys::kmsg(&format!("installed version not adopted: {e:#}"))?;
@@ -569,7 +601,7 @@ fn bring_up(cfg: &DeviceConfig, slot: Option<skyward_vab::Slot>, found: Result<k
     {
         skyward_sys::kmsg(&format!("logd not started: {e:#}"))?;
     }
-    if cfg.recovery.legacy_version.is_some() {
+    if cfg.recovery.uses_legacy_fbe() {
         // Establish the shared session ring before any service/decrypt
         // threads are created; old fscrypt searches the caller's keyrings.
         skyward_crypto::fscrypt::legacy_prepare_keyring()?;
@@ -602,6 +634,9 @@ fn bring_up(cfg: &DeviceConfig, slot: Option<skyward_vab::Slot>, found: Result<k
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
     skyward_sys::binder::prepare()?;
+    if legacy_fde {
+        secure::prepare_legacy_fde()?;
+    }
     if !cfg.owners.is_empty() {
         let handed = hand_over(&cfg.owners)?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
@@ -629,8 +664,9 @@ fn bring_up(cfg: &DeviceConfig, slot: Option<skyward_vab::Slot>, found: Result<k
     hardware.extend(configured.iter().map(|s| s.name()).filter(|name| name.contains('@')));
     hardware.sort();
     hardware.dedup();
+    secure::prepare_bundles(programs())?;
     if !hardware.is_empty() {
-        secure::prepare_hardware_directory(&hardware)?;
+        secure::prepare_hardware_directory(&hardware, legacy_fde)?;
         skyward_sys::kmsg("the directory for the phone's hardware services can run")?;
     }
     // A program that registers with the service directory needs the
@@ -668,7 +704,7 @@ fn bring_up(cfg: &DeviceConfig, slot: Option<skyward_vab::Slot>, found: Result<k
     for line in keys::describe(&steps) {
         skyward_sys::kmsg(&format!("for the phone's keys: {}", line.replace("\n  ", ", ")))?;
     }
-    keys::start(&steps)?;
+    keys::start(&steps, &module_folders(cfg)?)?;
     agree_on_the_notes_key(&registering)
 }
 
@@ -721,12 +757,7 @@ const LOGD_READY: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(target_os = "android")]
 fn start_logd(logd: &skyward_config::Logd) -> Result<()> {
     for library in &logd.libraries {
-        let from = Path::new(library);
-        let to = Path::new(RECOVERY_LIBRARIES).join(from.file_name().expect("the configuration names each library's file"));
-        let mut part = to.clone().into_os_string();
-        part.push(".part");
-        std::fs::copy(from, &part).with_context(|| format!("copy {library} to {}", Path::new(&part).display()))?;
-        std::fs::rename(&part, &to).with_context(|| format!("put {} in place", to.display()))?;
+        services::place(Path::new(library), Path::new(RECOVERY_LIBRARIES))?;
     }
     skyward_sys::set_prop("ctl.start", "logd")?;
     skyward_sys::wait_prop("logd.ready", "true", LOGD_READY)?;
@@ -872,6 +903,11 @@ fn recovery() -> Result<()> {
         let message = bcb::read(&misc)?;
         let mut request = message.request();
         if !request.work.lasts() {
+            bcb::clear(&misc)?;
+        }
+        if !cfg.recovery.fastbootd && request.work == bcb::Work::Fastboot {
+            skyward_sys::kmsg("ignored userspace fastboot request: disabled by device configuration")?;
+            request.work = bcb::Work::default();
             bcb::clear(&misc)?;
         }
         if !cfg.device.ab && matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
@@ -1069,7 +1105,19 @@ fn identify(path: &Path) -> Result<()> {
                 println!("all user data is erased once it is in, after the user agrees");
             }
         }
-        Package::Image(kind) => println!("{kind:?}, for {}", kind.partitions().join(" or ")),
+        Package::Image(image) => {
+            let how = if image.layout.sparse { ", in the sparse format" } else { "" };
+            println!("an image of {:?}, {} bytes in its partition{how}", image.kind, image.layout.size);
+            #[cfg(target_os = "android")]
+            {
+                use skyward_install::image::{named, targets};
+                let name = path.file_name().and_then(|name| name.to_str()).map(named);
+                let logical = skyward_vab::slot_names(booted_slot()?)?;
+                for target in targets(image.kind, name, Path::new(skyward_block::BY_NAME), &logical)? {
+                    println!("for {}, {:?}", target.name, target.place);
+                }
+            }
+        }
         Package::Script => println!("a zip that installs itself with a script"),
         Package::System(c) => {
             println!("the system {} {} ({}), to install beside the installed one", c.manifest.name, c.manifest.version, c.manifest.id);

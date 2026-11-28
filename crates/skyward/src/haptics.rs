@@ -1,4 +1,4 @@
-use crate::waveform::{made, share, ticks, RATE, TICKS_RATE};
+use crate::waveform::{made, scaled, share, ticks, RATE, TICKS_RATE};
 use anyhow::{anyhow, ensure, Context, Result};
 use evdev::raw_stream::RawDevice;
 use skyward_config::Strength;
@@ -32,6 +32,7 @@ const TICKS_REST: Duration = Duration::from_millis(40);
 pub struct Haptics {
     motor: Motor,
     strength: Strength,
+    scale_samples: bool,
     /// The click playing, by what takes it away and its count, until it is
     /// taken away; a click taken away early by the next is not taken away
     /// again.
@@ -58,6 +59,8 @@ enum Motor {
     /// how long the drive lasts; the `brightness` file such a folder usually
     /// carries does nothing at all, its driver's own setter being empty.
     Timed { folder: PathBuf, drive: u32 },
+    /// Legacy Android timed_output: write milliseconds directly to enable.
+    TimedOutput { folder: PathBuf, drive: u32 },
 }
 
 /// What a click is, for a driver that plays waveforms or samples.
@@ -85,8 +88,8 @@ impl Haptics {
     /// force-feedback driver's queue with what it plays, so the click is
     /// loaded only as it is played.
     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
-        let motor = match (cfg.click, &cfg.resonance, &cfg.timed) {
-            (Some(id), file, _) => {
+        let motor = match (cfg.click, &cfg.resonance, &cfg.timed, &cfg.timed_output) {
+            (Some(id), file, _, _) => {
         let (path, dev) = events()?;
         let ticks = match file {
                     Some(file) => {
@@ -108,7 +111,7 @@ impl Haptics {
                     ticks,
                 }
             }
-            (None, Some(file), _) => {
+            (None, Some(file), _, _) => {
                 let (path, dev) = events()?;
                 let hz = resonance(file)?;
                 eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
@@ -119,7 +122,7 @@ impl Haptics {
                     }),
                 }
             }
-            (None, None, Some(folder)) => {
+            (None, None, Some(folder), None) => {
                 let folder = PathBuf::from(folder);
                 ensure!(
                     folder.is_dir(),
@@ -136,10 +139,23 @@ impl Haptics {
                     drive: cfg.drive,
                 }
             }
-            (None, None, None) => unreachable!("the configuration names a click of one kind"),
+            (None, None, None, Some(folder)) => {
+                let folder = PathBuf::from(folder);
+                ensure!(
+                    folder.join("enable").is_file(),
+                    "{} has no timed_output enable file",
+                    folder.display()
+                );
+                eprintln!(
+                    "haptics {}: timed_output clicks of at most {} ms",
+                    folder.display(), cfg.drive
+                );
+                Motor::TimedOutput { folder, drive: cfg.drive }
+            }
+            _ => unreachable!("the configuration names a click of one kind"),
         };
         Ok(Haptics {
-            motor, strength: cfg.strength, playing: Arc::new(Mutex::new(None)), clicks: 0 })
+            motor, strength: cfg.strength, scale_samples: cfg.scale_samples, playing: Arc::new(Mutex::new(None)), clicks: 0 })
     }
 
     /// One short click at the strength the slider's `position` gives, after
@@ -161,7 +177,7 @@ impl Haptics {
         if let Some((taking, _)) = playing.take() {
             self.motor.stop(taking).context("take away the click still playing")?;
         }
-        let (taking, length) = self.motor.start(ticks, share)?;
+        let (taking, length) = self.motor.start(ticks, share, self.scale_samples)?;
         self.clicks += 1;
         let this = (taking, self.clicks);
         *playing = Some(this);
@@ -188,7 +204,7 @@ impl Motor {
     /// Play the click, or the ticks of the screen going off, once at
     /// `share` of its full strength, saying what takes it away and how
     /// long it plays.
-    fn start(&self, ticks: bool, share: f32) -> Result<(Taking, Duration)> {
+    fn start(&self, ticks: bool, share: f32, scale_samples: bool) -> Result<(Taking, Duration)> {
         match self {
             Motor::Events {
                 dev,
@@ -196,7 +212,7 @@ impl Motor {
                 ticks: tick,
             } => {
                 let effect = if ticks { tick.as_ref().unwrap_or(click) } else { click };
-        let loaded = upload(dev, effect, share).context("load the click")?;
+        let loaded = upload(dev, effect, share, scale_samples).context("load the click")?;
         play(dev, loaded.slot).context("play the click")?;
                 // The driver keeps the ticks playing after their samples
                 // run out; the motor comes to rest on its own first.
@@ -214,6 +230,14 @@ impl Motor {
                 write_at(folder, "activate", "1").context("ask the driver to start the drive")?;
                 Ok((Taking::Drive, Duration::from_millis(u64::from(ms))))
             }
+            Motor::TimedOutput { folder, drive } => {
+                // Keep the driver's own voltage and waveform settings.
+                // The strength slider changes only the drive duration.
+                let ms = (*drive as f32 * share).round().max(1.0) as u32;
+                write_at(folder, "enable", &ms.to_string())
+                    .with_context(|| format!("start a timed_output drive of {ms} ms"))?;
+                Ok((Taking::Drive, Duration::from_millis(u64::from(ms))))
+            }
         }
     }
 
@@ -222,6 +246,7 @@ impl Motor {
         match (self, taking) {
             (Motor::Events { dev, .. }, Taking::Slot(slot)) => erase(dev, slot),
             (Motor::Timed { folder, .. }, Taking::Drive) => write_at(folder, "activate", "0"),
+            (Motor::TimedOutput { folder, .. }, Taking::Drive) => write_at(folder, "enable", "0"),
             // A click of one motor taken away from the other is no click at
             // all playing, and there is nothing to stop.
             _ => Ok(()),
@@ -237,6 +262,10 @@ impl Motor {
                 ticks: ticks.clone(),
             },
             Motor::Timed { folder, drive } => Motor::Timed {
+                folder: folder.clone(),
+                drive: *drive,
+            },
+            Motor::TimedOutput { folder, drive } => Motor::TimedOutput {
                 folder: folder.clone(),
                 drive: *drive,
             },
@@ -312,8 +341,16 @@ struct Samples {
 
 /// Load `click` at `share` of its full strength as a custom periodic
 /// effect in a slot of its own. The driver drives the motor at the click's
-/// highest voltage times the magnitude.
-fn upload(dev: &File, click: &Click, share: f32) -> Result<Loaded> {
+/// highest voltage times the magnitude; where it is given the strength in
+/// the samples it plays, `scale_samples`, they are made that share of
+/// themselves and the magnitude is the full one.
+fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<Loaded> {
+    let share = share.clamp(0.0, 1.0);
+    // Kept until the driver has copied what the effect points to.
+    let lighter = match click {
+        Click::Samples { data, .. } if scale_samples => Some(scaled(data, share)),
+        _ => None,
+    };
     // The driver tells the two kinds apart by the length in bytes of what
     // the effect points to, and loads nothing for any other length, though
     // the upload still succeeds. For a waveform it keeps it reads the
@@ -329,15 +366,14 @@ fn upload(dev: &File, click: &Click, share: f32) -> Result<Loaded> {
         Click::Samples { data, rate } => {
             samples.length = u32::try_from(data.len())?;
             samples.rate = *rate;
-            samples.data = data.as_ptr();
-            (std::mem::size_of::<Samples>(), (&mut samples as *mut Samples).cast::<i16>(),
-            )
+            samples.data = lighter.as_deref().unwrap_or(data).as_ptr();
+            (std::mem::size_of::<Samples>(), (&mut samples as *mut Samples).cast::<i16>())
         }
     };
     let periodic = libc::ff_periodic_effect {
         waveform: FF_CUSTOM,
         period: 0,
-        magnitude: (share.clamp(0.0, 1.0) * f32::from(i16::MAX)).round() as i16,
+        magnitude: if lighter.is_some() { i16::MAX } else { (share * f32::from(i16::MAX)).round() as i16 },
         offset: 0,
         phase: 0,
         envelope: libc::ff_envelope { attack_length: 0, attack_level: 0, fade_length: 0, fade_level: 0 },

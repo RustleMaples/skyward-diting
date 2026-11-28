@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 mod avb;
 mod recovery;
+mod fastboot;
 mod described;
+mod awk;
+mod rpmb;
 
 use skyward_bootimg::{BootImage, Format, Ramdisk};
 
@@ -21,6 +24,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant, reason = "one command is parsed once; boxing paths adds no useful benefit")]
 enum Cmd {
     /// Print an image's header and the files in its ramdisk.
     List { image: PathBuf },
@@ -69,6 +73,10 @@ enum Cmd {
         /// without an NTFS driver; includes its licence and source.
         #[arg(long)]
         ntfs3g: Option<PathBuf>,
+        /// Override the bundled AWK with a static arm64 bundle (awk, LICENSE,
+        /// VERSION). Without this option, recovery.awk selects the bundled tool.
+        #[arg(long)]
+        awk: Option<PathBuf>,
         /// A local static AArch64 shell to install as /system/bin/sh when
         /// stock recovery has no usable shell. No binary is downloaded.
         #[arg(long)]
@@ -151,7 +159,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, partition_size: capacity, binary, system_init, ntfs3g, shell, adbd, adb_key, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, partition_size: capacity, binary, system_init, ntfs3g, awk, shell, adbd, adb_key, config, font, mono, mono_license, out } => {
             let mut img = BootImage::read(&stock)?;
             let size = match partition_size(&stock) {
                 Ok(size) => Some(size),
@@ -170,6 +178,12 @@ fn main() -> Result<()> {
             }
             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
             let cfg = skyward_config::DeviceConfig::load(&config)?;
+            let format = match cfg.recovery.ramdisk_compression {
+                None => format,
+                Some(skyward_config::RamdiskCompression::Gzip) => Format::Gzip,
+                Some(skyward_config::RamdiskCompression::Lz4) => Format::Lz4,
+                Some(skyward_config::RamdiskCompression::Lzma) => Format::Lzma,
+            };
             if let Some(version) = &cfg.recovery.legacy_version {
                 let abootimg_oxide::Header::V0(header) = &mut img.header else {
                     anyhow::bail!("legacy_version requires a v0-v2 recovery image");
@@ -189,6 +203,8 @@ fn main() -> Result<()> {
             }
             recovery::install(&mut rd, read(&binary)?)?;
             recovery::install_shell(&mut rd, shell.map(|path| read(&path)).transpose()?)?;
+            awk::install_selected(&mut rd, cfg.recovery.awk, awk.as_deref())?;
+            rpmb::install_selected(&mut rd, cfg.recovery.legacy_rpmb_compat)?;
             if let Some(path) = adbd {
                 let data = read(&path)?;
                 let digest = Sha256::digest(&data);
@@ -224,25 +240,21 @@ fn main() -> Result<()> {
             rd.add(mtp_rc, 0o644, MTP_RC.to_vec())?;
             if !cfg.device.ab {
                 if has_root_init_rc {
-                    let entry = rd.find("init.rc").unwrap();
-                    let mut init = String::from_utf8(entry.data.clone()).context("init.rc is not text")?;
-                    if !init.contains(&format!("import /{mtp_rc}")) {
-                        init = format!("import /{mtp_rc}\n{init}");
-                        rd.replace("init.rc", init.into_bytes())?;
-                    }
+                    recovery::import_legacy_rc(&mut rd, mtp_rc)?;
                 }
                 // Older vendor rules bind their kernel MTP function before
                 // Skyward has supplied FunctionFS descriptors. Keep their
                 // plain ADB setup, but let Skyward own the combined port.
                 for entry in &mut rd.entries {
-                    if entry.name.ends_with(".rc") && !entry.is_dir() {
-                        if let Ok(text) = std::str::from_utf8(&entry.data) {
-                            let changed = legacy_rc(&entry.name, text);
-                            if changed != text { entry.data = changed.into_bytes(); }
-                        }
+                    if entry.name.ends_with(".rc") && !entry.is_dir()
+                        && let Ok(text) = std::str::from_utf8(&entry.data)
+                    {
+                        let changed = legacy_rc(&entry.name, text);
+                        if changed != text { entry.data = changed.into_bytes(); }
                     }
                 }
             }
+            fastboot::configure(&mut rd, cfg.recovery.fastbootd)?;
             // Remove stock assignments before setting recovery properties:
             // legacy init may publish read-only properties as it parses them.
             // Stock user-build adbd may still enforce authentication; adb_keys
