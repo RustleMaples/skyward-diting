@@ -662,6 +662,8 @@ fn bring_up(cfg: &DeviceConfig, slot: Option<skyward_vab::Slot>, found: Result<k
     }
     let mut hardware: Vec<String> = programs().filter_map(|s| s.ready_hardware_service.clone()).collect();
     hardware.extend(configured.iter().map(|s| s.name()).filter(|name| name.contains('@')));
+    #[cfg(feature = "wifi")]
+    hardware.extend(cfg.wlan.iter().map(|w| w.service.clone()).filter(|name| name.contains('@')));
     hardware.sort();
     hardware.dedup();
     secure::prepare_bundles(programs())?;
@@ -680,7 +682,7 @@ fn bring_up(cfg: &DeviceConfig, slot: Option<skyward_vab::Slot>, found: Result<k
         registering.push(skyward_omapi::SERVICE.to_string());
     }
     #[cfg(feature = "wifi")]
-    registering.extend(cfg.wlan.iter().map(|w| w.service.clone()));
+    registering.extend(cfg.wlan.iter().map(|w| w.service.clone()).filter(|name| !name.contains('@')));
     // A program may register more than the recovery waits for, as the
     // WLAN's supplicant registers its maker's own service beside
     // Android's, and ends where the directory turns one of them away. So
