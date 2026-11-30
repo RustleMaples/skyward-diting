@@ -86,6 +86,9 @@ pub struct DeviceConfig {
     pub wipe: Wipe,
     #[serde(default)]
     pub backup: Backup,
+    /// AVB controls allowed by this device's bootloader.
+    #[serde(default)]
+    pub avb: Avb,
     /// The phone's WLAN, on phones whose driver the recovery brings up.
     #[serde(default)]
     pub wlan: Option<Wlan>,
@@ -96,6 +99,27 @@ pub struct DeviceConfig {
     /// The stock build the recovery is made on.
     #[serde(default)]
     pub stock: Option<Stock>,
+}
+
+/// Whether the phone's bootloader takes the vbmeta flags a recovery writes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Avb {
+    /// False where the bootloader checks vbmeta itself: a flag written here
+    /// leaves the phone at the bootloader instead of starting, so the flags
+    /// may only be restored to enabled.
+    #[serde(default = "default_true")]
+    pub writable: bool,
+    /// False where turning the bootloader's verification off leaves the
+    /// phone at the bootloader: dm-verity may still be turned off, which is
+    /// the flag a recovery writes to install over a verified system.
+    #[serde(default = "default_true")]
+    pub verification: bool,
+}
+
+impl Default for Avb {
+    fn default() -> Self {
+        Self { writable: true, verification: true }
+    }
 }
 
 /// Opt-in changes to the stock recovery runtime.
@@ -945,6 +969,18 @@ fn validate_firmware(file: &Firmware) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn avb_capabilities_are_optional_and_can_be_restricted_per_device() {
+        let base = include_str!("../../../devices/polaris.toml");
+        let old = DeviceConfig::parse(base).unwrap();
+        assert_eq!(old.avb, Avb::default());
+        let limited = DeviceConfig::parse(&format!("{base}\n[avb]\nverification = false\n")).unwrap();
+        assert!(limited.avb.writable);
+        assert!(!limited.avb.verification);
+        let readonly = DeviceConfig::parse(&format!("{base}\n[avb]\nwritable = false\n")).unwrap();
+        assert!(!readonly.avb.writable);
+    }
 
     #[test]
     fn apex_loop_context_is_explicit_and_validated() {

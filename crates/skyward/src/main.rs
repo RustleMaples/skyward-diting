@@ -15,6 +15,8 @@ mod bundles;
 mod decrypt;
 #[cfg(any(target_os = "android", test))]
 mod directory;
+#[cfg(all(feature = "wifi", any(target_os = "android", test)))]
+mod fileserve;
 #[cfg(target_os = "android")]
 mod firmware;
 #[cfg(target_os = "android")]

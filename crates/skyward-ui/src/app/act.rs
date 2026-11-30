@@ -3,11 +3,39 @@
 use super::*;
 
 impl App {
+    /// The runtime read the slot's vbmeta flags: the switches take them.
+    pub fn set_avb(&mut self, status: Result<AvbStatus, String>) {
+        if let Ok(status) = &status {
+            self.state.avb_verity = status.verity;
+            self.state.avb_verification = status.verification;
+        }
+        self.state.avb = Some(status);
+        self.refresh();
+    }
+
+    /// A write of the vbmeta flags ended: the page says how, and reads the
+    /// flags again where it went.
+    pub fn avb_changed(&mut self, result: Result<AvbStatus, String>, now: u64) {
+        match &result {
+            Ok(_) => self.state.avb_notice = Some(self.state.lang.pick(texts::local::AVB_WRITTEN).to_string()),
+            Err(why) => self.state.avb_notice = Some(why.clone()),
+        }
+        self.set_avb(result);
+        self.wake(now);
+    }
+
     /// Carry out a tapped control.
     pub(super) fn act(&mut self, action: Action, now: u64) -> Vec<Effect> {
         let l = self.state.lang;
         match action {
+            action @ (Action::ModuleOpen(_) | Action::ModuleToggle | Action::ModuleRemove
+                | Action::ModuleRefresh | Action::ModulePick | Action::ModuleCancel | Action::InstallAsModule
+                | Action::ModuleManager(_) | Action::ModulePage(_)) => return self.module_action(action, now),
             Action::Open(s) => {
+                if s == Screen::Avb {
+                    self.state.avb = None;
+                    self.state.avb_notice = None;
+                }
                 if s == Screen::Search && self.screen() == Screen::Home {
                     // The bar moves up from where it stands unfolded: a
                     // page easing there for the keys gets there at once.
@@ -20,6 +48,41 @@ impl App {
                     self.open(s);
                 }
                 return self.arrive_at(s);
+            }
+            Action::ServePick => {
+                self.state.file_serve = false;
+                self.state.module_selecting = false;
+                self.state.file_serve_selecting = true;
+                self.state.clip = None;
+                self.state.files = Folder::new(&self.state.file_serve_folder);
+                self.open(Screen::Files);
+                return self.arrive_at(Screen::Files);
+            }
+            Action::ServeCancel => {
+                self.state.file_serve_selecting = false;
+                self.leave(true);
+                self.stack.pop();
+                self.settle_page();
+                self.refresh();
+            }
+            Action::ServeHere => {
+                let path = std::path::Path::new(&self.state.files.path);
+                if self.state.file_serve_selecting && path.starts_with("/sdcard")
+                    && path.components().all(|c| !matches!(c, std::path::Component::ParentDir)) {
+                    self.state.file_serve_folder = self.state.files.path.clone();
+                    return self.act(Action::ServeCancel, now);
+                }
+            }
+            Action::ChooseServeEntry(i) => {
+                if self.state.file_serve_selecting {
+                    let entry = self.state.files.entry(i);
+                    if matches!(entry.kind, FileKind::Folder { .. }) {
+                        let path = self.state.files.inside(&entry.name);
+                        let scroll = self.top().1;
+                        self.state.files.leave(scroll);
+                        return vec![Effect::ReadDir(path)];
+                    }
+                }
             }
             Action::OpenData => return self.open_data(),
             Action::Skip => {
@@ -67,9 +130,32 @@ impl App {
                 self.refresh();
             }
             Action::Toggle(switch) => {
+                if switch == Switch::FileServe {
+                    if self.state.wlan.is_none() { return Vec::new(); }
+                    self.state.file_serve_error = None;
+                    self.state.file_serve_url = None;
+                    self.state.file_serve_count = 0;
+                }
+                if matches!(switch, Switch::AvbVerity | Switch::AvbVerification) {
+                    let on = match switch {
+                        Switch::AvbVerity => self.state.avb_verity,
+                        Switch::AvbVerification => self.state.avb_verification,
+                        _ => unreachable!(),
+                    };
+                    let blocked = on && (!self.state.avb_writable
+                        || (switch == Switch::AvbVerification && !self.state.avb_verification_writable));
+                    if blocked {
+                        let why = if self.state.avb_writable { texts::local::AVB_VERITY_ONLY } else { texts::local::AVB_UNSUPPORTED };
+                        self.say(l.pick(why), now);
+                        return Vec::new();
+                    }
+                }
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
                     Switch::FileTransfer => &mut self.state.file_transfer,
+                    Switch::FileServe => &mut self.state.file_serve,
+                    Switch::AvbVerity => &mut self.state.avb_verity,
+                    Switch::AvbVerification => &mut self.state.avb_verification,
                     Switch::Compress => &mut self.state.compress,
                     Switch::Verify => &mut self.state.verify,
                     Switch::Signature => &mut self.state.check_signature,
@@ -394,12 +480,25 @@ impl App {
                 }
             }
             Action::ClearSearch => {
-                self.state.search.clear();
+                if self.screen() == Screen::ModuleSearch {
+                    self.state.module_search.clear();
+                    self.state.module_page = 0;
+                } else {
+                    self.state.search.clear();
+                }
                 self.edits += 1;
                 self.refresh();
             }
             Action::OpenEntry(i) => {
                 let entry = self.state.files.entry(i).clone();
+                if self.state.module_selecting && !matches!(entry.kind, FileKind::Folder { .. } | FileKind::Link { folder: true, .. }) {
+                    if entry.kind == FileKind::File && entry.name.to_ascii_lowercase().ends_with(".zip") {
+                        self.module_package(self.state.files.inside(&entry.name));
+                        return self.arrive_at(Screen::ModuleInstall);
+                    }
+                    self.say(l.pick(texts::root_modules::ZIP_ONLY), now);
+                    return Vec::new();
+                }
                 match entry.kind {
                     FileKind::Folder { .. } | FileKind::Link { folder: true, .. } => {
                         let scroll = self.top().1;
@@ -453,6 +552,9 @@ impl App {
             Action::OpenAncestor(depth) => {
                 let screen = self.screen();
                 if let Some(path) = self.state.folder(screen).ancestor(depth) {
+                    if self.state.file_serve_selecting && !std::path::Path::new(&path).starts_with("/sdcard") {
+                        return Vec::new();
+                    }
                     return vec![match screen {
                         Screen::Choose(place) => Effect::ReadPlace(place, path),
                         _ => Effect::ReadDir(path),
@@ -687,6 +789,7 @@ impl App {
     fn typing(&mut self) -> &mut String {
         match self.screen() {
             Screen::Search => &mut self.state.search,
+            Screen::ModuleSearch => &mut self.state.module_search,
             Screen::Decrypt => &mut self.state.code,
             Screen::Rename => &mut self.state.new_name,
             Screen::WlanPassword => &mut self.state.password,
@@ -731,6 +834,7 @@ impl App {
             }
             Cap::Show(layer) => self.state.layer = layer,
             Cap::Enter => match self.screen() {
+                Screen::ModuleSearch => return self.back(now),
                 Screen::Search => {
                     if let Some(first) = search::find_on(&self.state.search, l, |screen| self.state.offers(screen)).first() {
                         return self.act(Action::Open(first.screen), now);
@@ -839,6 +943,7 @@ impl App {
     pub(super) fn confirmed(&mut self, which: Confirm, now: u64) -> Vec<Effect> {
         let (l, mut fx) = (self.state.lang, Vec::new());
         match which {
+            Confirm::DeleteModule | Confirm::InstallModule => return self.module_confirmed(which, now),
             Confirm::Reboot => {
                 if let Some(&target) = TARGETS.get(self.state.reboot)
                     && (target != Target::Fastboot || self.state.fastbootd)
@@ -935,6 +1040,25 @@ impl App {
                 _ => self.say(l.pick(texts::slot::UNREADABLE), now),
             },
             Confirm::FactoryReset => fx.push(Effect::FactoryReset),
+            Confirm::Avb => {
+                let unlocked = self.state.avb.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.unlocked));
+                if !self.state.avb_writable && self.state.avb.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s|
+                    (s.verity && !self.state.avb_verity) || (s.verification && !self.state.avb_verification))) {
+                    self.state.avb_notice = Some(l.pick(texts::local::AVB_UNSUPPORTED).to_string());
+                    self.refresh();
+                } else if !self.state.avb_verification_writable && !self.state.avb_verification
+                    && self.state.avb.as_ref().is_some_and(|s| s.as_ref().is_ok_and(|s| s.verification)) {
+                    self.state.avb_notice = Some(l.pick(texts::local::AVB_VERITY_ONLY).to_string());
+                    self.refresh();
+                } else if unlocked {
+                    fx.push(Effect::SetAvb { verity: self.state.avb_verity, verification: self.state.avb_verification });
+                } else {
+                    let why = l.pick(texts::local::AVB_LOCKED_REFUSAL);
+                    self.state.avb_notice = Some(why.to_string());
+                    self.refresh();
+                }
+            }
+
             Confirm::Merge => {
                 if self.state.update == Standing::Waiting {
                     self.state.update = Standing::Merging(0.0);
@@ -1012,6 +1136,88 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::testing::*;
+
+    #[test]
+    fn avb_reads_on_entry_and_refuses_writes_when_locked_or_unreadable() {
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        assert_eq!(app.act(Action::Open(Screen::Avb), 0), vec![Effect::ReadAvb]);
+        assert!(app.confirmed(Confirm::Avb, 0).is_empty());
+        app.set_avb(Ok(AvbStatus { partition: "vbmeta".into(), verity: true, verification: true, unlocked: false }));
+        app.act(Action::Toggle(Switch::AvbVerity), 0);
+        assert!(app.confirmed(Confirm::Avb, 0).is_empty());
+        app.set_avb(Err("no AVB 2.0 metadata".into()));
+        assert!(app.confirmed(Confirm::Avb, 0).is_empty());
+    }
+
+    #[test]
+    fn read_only_avb_can_restore_disabled_checks_without_disabling_another() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Avb, W, H, PPD);
+        app.state.avb_writable = false;
+        app.set_avb(Ok(AvbStatus { partition: "boot".into(), verity: true, verification: false, unlocked: true }));
+        let frame = app.frame(&f, &i);
+        assert!(!frame.hits.iter().any(|hit| hit.action == Action::Toggle(Switch::AvbVerity)));
+        assert!(frame.hits.iter().any(|hit| hit.action == Action::Toggle(Switch::AvbVerification)));
+        app.act(Action::Toggle(Switch::AvbVerity), 0);
+        assert!(app.state.avb_verity);
+        app.act(Action::Toggle(Switch::AvbVerification), 0);
+        assert_eq!(app.confirmed(Confirm::Avb, 0), vec![Effect::SetAvb { verity: true, verification: true }]);
+    }
+
+    #[test]
+    fn wireless_controls_have_a_page_and_folder_selection_does_not_install_files() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        assert!(!app.frame(&f, &i).hits.iter().any(|hit| hit.action == Action::Open(Screen::Serve)));
+        app.set_wlan(skyward_net::wlan::Wlan::default());
+        assert!(app.frame(&f, &i).hits.iter().any(|hit| hit.action == Action::Open(Screen::Serve)));
+        app.act(Action::Open(Screen::Serve), 0);
+        app.state.data = Data::Open;
+        assert!(app.frame(&f, &i).hits.iter().any(|hit| hit.action == Action::ServePick));
+        app.act(Action::Toggle(Switch::FileServe), 0);
+        assert!(app.state.file_serve);
+        app.set_file_serve_url(Some("http://192.168.1.2:8080/".into()));
+        app.set_file_serve_status(7, None);
+        assert_eq!(app.state.file_serve_count, 7);
+        assert_eq!(app.act(Action::ServePick, 0), vec![Effect::ReadDir("/sdcard".into())]);
+        assert!(!app.state.file_serve);
+        assert!(app.frame(&f, &i).dock.as_ref().unwrap().hits.iter().any(|hit| hit.action == Action::ServeHere));
+        assert!(app.act(Action::OpenAncestor(0), 0).is_empty(), "share selection cannot climb outside internal storage");
+        app.state.files.path = "/sdcard/Download".into();
+        app.act(Action::ServeHere, 0);
+        assert_eq!(app.state.file_serve_folder, "/sdcard/Download");
+        assert_eq!(app.screen(), Screen::Serve);
+        assert!(!app.state.file_serve_selecting);
+        app.act(Action::ServePick, 0);
+        app.act(Action::ServeCancel, 0);
+        assert_eq!(app.screen(), Screen::Serve);
+        assert_eq!(app.state.file_serve_folder, "/sdcard/Download");
+        app.set_file_serve_status(0, Some("port busy".into()));
+        app.act(Action::Toggle(Switch::FileServe), 0);
+        assert!(app.state.file_serve_error.is_none());
+    }
+
+    #[test]
+    fn a_phone_whose_bootloader_checks_the_boot_image_may_still_turn_verity_off() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Avb, W, H, PPD);
+        app.state.avb_verification_writable = false;
+        app.set_avb(Ok(AvbStatus { partition: "vbmeta_b".into(), verity: true, verification: true, unlocked: true }));
+        let frame = app.frame(&f, &i);
+        assert!(frame.hits.iter().any(|hit| hit.action == Action::Toggle(Switch::AvbVerity)));
+        assert!(!frame.hits.iter().any(|hit| hit.action == Action::Toggle(Switch::AvbVerification)), "boot verification is a status, not a control");
+        assert!(app.act(Action::Toggle(Switch::AvbVerification), 0).is_empty(), "boot verification is not turned off here");
+        assert!(app.state.avb_verification);
+        assert!(app.act(Action::Toggle(Switch::AvbVerity), 0).is_empty());
+        assert!(!app.state.avb_verity, "dm-verity is turned off");
+        assert_eq!(
+            app.confirmed(Confirm::Avb, 0),
+            vec![Effect::SetAvb { verity: false, verification: true }],
+            "the verity flag alone is written"
+        );
+        let mut c = crate::Canvas::new(W, H);
+        app.compose(&mut c, &f, &i, "12:00", 0);
+    }
 
     #[test]
     fn search_finds_by_pinyin_typed_on_its_own_keyboard() {

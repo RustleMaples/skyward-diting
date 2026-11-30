@@ -45,6 +45,7 @@ mod install;
 mod keys;
 mod manager;
 mod mount;
+mod modules;
 mod nav;
 mod power;
 mod prefs;
@@ -69,6 +70,7 @@ pub use frame::*;
 pub use install::*;
 pub use manager::*;
 pub use mount::*;
+pub use modules::*;
 pub use prefs::*;
 pub use reboot::*;
 pub use relabel::*;
@@ -114,6 +116,10 @@ pub enum Screen {
     /// Tools for the experienced: files, a terminal, the logs.
     Advanced,
     Files,
+    Modules,
+    ModuleInfo,
+    ModuleInstall,
+    ModuleSearch,
     /// One file, and what can be done with it.
     FileInfo,
     /// The permission bits of the entry the file page shows, a switch each.
@@ -121,6 +127,10 @@ pub enum Screen {
     /// A text file, changed on the screen's keyboard and then saved.
     Editor,
     Terminal,
+    /// Read and change AVB 2.0 flags, after explicit confirmation.
+    Avb,
+    /// Browser upload and download over the connected WLAN.
+    Serve,
     /// Giving the data partition's files the SELinux labels the installed
     /// system's rules give them: what it does and a swipe to start, then
     /// how far it has come and how it ended.
@@ -194,6 +204,8 @@ pub enum Screen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirm {
+    DeleteModule,
+    InstallModule,
     Reboot,
     Wipe,
     /// Make one partition afresh, its row on the wipe page having been
@@ -206,6 +218,8 @@ pub enum Confirm {
     Slot,
     /// Erase all user data, as the system offered when it could not start.
     FactoryReset,
+    /// Apply the AVB checks shown on the page.
+    Avb,
     /// Delete the entry the file page shows.
     DeleteEntry,
     /// Delete the backup the restore page shows.
@@ -236,6 +250,15 @@ pub enum Confirm {
 /// What a control does when touched.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    ModuleOpen(usize),
+    ModuleToggle,
+    ModuleRemove,
+    ModuleRefresh,
+    ModulePick,
+    ModuleCancel,
+    InstallAsModule,
+    ModuleManager(skyward_install::root_modules::Manager),
+    ModulePage(i8),
     Open(Screen),
     /// Leave the decrypt page for the page it was opened from; the page
     /// the recovery started on, for the home page without keeping it
@@ -316,6 +339,10 @@ pub enum Action {
     /// Open the file manager's entry at this place in the folder: a folder
     /// to look in, a text file to edit, or what can be done with any other.
     OpenEntry(usize),
+    ServePick,
+    ServeHere,
+    ServeCancel,
+    ChooseServeEntry(usize),
     /// Open the terminal in the folder the file manager shows.
     TerminalHere,
     /// Open the entry at this place in a place's folder: a folder to look
@@ -425,9 +452,28 @@ pub enum Shot {
     Held,
 }
 
+/// What the slot's vbmeta says of the checks the bootloader makes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AvbStatus {
+    pub partition: String,
+    pub verity: bool,
+    pub verification: bool,
+    /// The bootloader is unlocked, which writing the flags needs.
+    pub unlocked: bool,
+}
+
+
 /// Work the runtime carries out on the UI's behalf.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    ReadModules,
+    ModuleSwitch(String, bool),
+    ModuleRemove(String, bool),
+    ModuleInstall { path: String, manager: skyward_install::root_modules::Manager },
+    /// Read the current AVB flags.
+    ReadAvb,
+    /// Set both AVB checks in one transaction.
+    SetAvb { verity: bool, verification: bool },
     Reboot(Target),
     /// A short tap of the vibration motor.
     Haptic,
