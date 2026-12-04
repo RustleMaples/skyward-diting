@@ -52,6 +52,7 @@ pub struct Settings {
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    pub file_serve: bool,
     pub install: Install,
     pub backup: Backup,
     pub logs: Logs,
@@ -131,6 +132,7 @@ impl Settings {
             vibrate: state.vibrate,
             vibration: state.vibration,
             file_transfer: state.file_transfer,
+            file_serve: false,
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
             backup: Backup {
                 parts: BackupChoice::chosen(&state.backup),
@@ -193,6 +195,7 @@ impl Settings {
             state.vibration = self.vibration;
         }
         state.file_transfer = self.file_transfer;
+        state.file_serve = false; // Writable sharing needs a fresh opt-in on each boot.
         state.check_signature = self.install.check_signature;
         state.keep_recovery = self.install.keep_recovery;
         state.backup = tick(&self.backup.parts, std::mem::take(&mut state.backup));
@@ -319,6 +322,21 @@ impl Keeper {
 mod tests {
     use super::*;
     use crate::app::listed;
+
+    #[test]
+    fn wireless_transfer_is_opt_in_and_keeps_no_stale_address() {
+        let empty = Settings::read("{}").unwrap();
+        assert!(!empty.file_serve);
+        let mut state = State::default();
+        state.file_serve = true;
+        state.file_serve_url = Some("http://192.168.1.2:8080/".into());
+        let text = Settings::of(&state).text();
+        assert!(!text.contains("192.168.1.2"));
+        let mut restored = State::default();
+        Settings::read(&text).unwrap().apply(&mut restored);
+        assert!(!restored.file_serve);
+        assert!(restored.file_serve_url.is_none());
+    }
 
     /// Where a zone is in [`TIME_ZONES`], by its name in the tz database.
     fn zone(tz: &str) -> usize {

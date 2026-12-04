@@ -5,6 +5,21 @@
 use super::*;
 
 impl App {
+    pub fn set_file_serve_status(&mut self, count: u64, error: Option<String>) {
+        if self.state.file_serve_count != count || self.state.file_serve_error != error {
+            self.state.file_serve_count = count;
+            self.state.file_serve_error = error;
+            self.refresh();
+        }
+    }
+
+    pub fn set_file_serve_url(&mut self, url: Option<String>) {
+        if self.state.file_serve_url != url {
+            self.state.file_serve_url = url;
+            self.refresh();
+        }
+    }
+
     /// What the status bar shows, its clock reading `clock`: the battery,
     /// the network joined, the data partition's lock, the slot the system
     /// runs from, and the battery's temperature.

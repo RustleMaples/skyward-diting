@@ -27,6 +27,8 @@ use skyward_systems::{Held, Who};
 use skyward_vab::{Slot, Standing};
 use std::path::Path;
 
+mod root_modules;
+
 // The colours the stock Settings fills its icons' tiles with, the same in
 // light and dark mode.
 const BLUE: Rgba = Rgba::rgb(0x34, 0x82, 0xff);
@@ -80,10 +82,16 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::BackupJob => backup_job(cx),
         Screen::Advanced => advanced(cx),
         Screen::Files => files(cx),
+        Screen::Modules => root_modules::modules(cx),
+        Screen::ModuleInfo => root_modules::info(cx),
+        Screen::ModuleInstall => root_modules::install(cx),
+        Screen::ModuleSearch => root_modules::search(cx),
         Screen::FileInfo => file_info(cx),
         Screen::Permissions => permissions(cx),
         Screen::Editor => editor(cx),
         Screen::Terminal => terminal(cx),
+        Screen::Avb => avb_page(cx),
+        Screen::Serve => serve(cx),
         Screen::Relabel => relabel(cx),
         Screen::Filesystems => filesystems(cx),
         Screen::Filesystem => filesystem(cx),
@@ -117,6 +125,8 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
 pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
     use texts::confirm;
     let (label, danger) = match which {
+        Confirm::DeleteModule => (texts::root_modules::CONFIRM_REMOVE, true),
+        Confirm::InstallModule => (texts::root_modules::CONFIRM_INSTALL, true),
         Confirm::Filesystem => match s.fs_action {
             FsAction::Repair => (confirm::REPAIR, true),
             FsAction::Remake(_) => (confirm::CHANGE, true),
@@ -128,6 +138,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::Backup => (confirm::BACK_UP, false),
         Confirm::Restore => (confirm::RESTORE, true),
         Confirm::Slot => (confirm::SWITCH, true),
+        Confirm::Avb => (texts::local::AVB_WRITE, true),
         Confirm::FactoryReset => (confirm::FACTORY_RESET, true),
         Confirm::DeleteEntry | Confirm::DeleteBackup => (confirm::DELETE, true),
         Confirm::Install => (confirm::INSTALL, false),
@@ -271,6 +282,8 @@ pub fn home(cx: &Ctx) -> Frame {
     }
     let tools = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::page::INSTALL)).icon(GREEN, Icon::Install),
+        Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
+        Row::new(l.pick(texts::root_modules::TITLE)).icon(PURPLE, Icon::Layers),
         Row::new(l.pick(texts::page::BACKUP)).icon(BLUE, Icon::Backup),
         Row::new(l.pick(texts::page::RESTORE)).icon(PURPLE, Icon::Restore),
         Row::new(l.pick(texts::page::MOUNT)).icon(SLATE, Icon::Mount),
@@ -278,6 +291,8 @@ pub fn home(cx: &Ctx) -> Frame {
     ]);
     out.extend(hits(&tools.rows, &[
         Action::Open(Screen::Install),
+        Action::Open(Screen::Files),
+        Action::Open(Screen::Modules),
         Action::Open(Screen::Backup),
         Action::Open(Screen::Restore),
         Action::Open(Screen::Mount),
@@ -361,12 +376,40 @@ pub fn settings(cx: &Ctx) -> Frame {
     ]);
     out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
     y = widgets::section(&mut c, t, f, general.bottom, "USB");
-    let usb = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::settings::FILE_TRANSFER)).icon(BLUE, Icon::Usb).trail(Trail::Switch(s.file_transfer))]);
-    out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
+    let mut transfer_rows = vec![
+        Row::new(l.pick(texts::settings::FILE_TRANSFER)).icon(BLUE, Icon::Usb).trail(Trail::Switch(s.file_transfer)),
+    ];
+    let mut transfer_actions = vec![Action::Toggle(Switch::FileTransfer)];
+    if s.wlan.is_some() {
+        let serve = Row::new(l.pick(texts::local::WIRELESS_TRANSFER)).icon(BLUE, Icon::Wlan);
+        transfer_rows.push(match &s.file_serve_url {
+            Some(url) => serve.subtitle(url),
+            None => serve,
+        });
+        transfer_actions.push(Action::Open(Screen::Serve));
+    }
+
+    let usb = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &transfer_rows,
+    );
+    out.extend(hits(&usb.rows, &transfer_actions));
     y = widgets::footnote(&mut c, t, f, usb.bottom, l.pick(texts::settings::FILE_TRANSFER_NOTE));
     y = widgets::section(&mut c, t, f, y, l.pick(texts::settings::DEBUGGING));
-    let debug = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal)]);
-    out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal)]));
+    let debug = widgets::list(
+        &mut c,
+        t,
+        f,
+        y,
+        &[
+            Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
+            Row::new(l.pick(texts::local::AVB_CHECKS)).icon(SLATE, Icon::Shield),
+        ],
+    );
+    out.extend(hits(&debug.rows, &[Action::Open(Screen::Terminal), Action::Open(Screen::Avb)]));
     y = widgets::section(&mut c, t, f, debug.bottom, l.pick(texts::settings::ABOUT));
     let mut rows = vec![Row::new(l.pick(texts::page::ABOUT)).trail(Trail::Value(VERSION))];
     let mut opens = vec![Action::Open(Screen::About)];
@@ -397,8 +440,104 @@ fn skyward_value(cx: &Ctx) -> Option<&'static str> {
     }
 }
 
-/// How long the screen stays on with nothing touched, opened from the
-/// settings.
+/// Read the real AVB flags before offering changes; write only on confirmation.
+pub fn avb_page(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = page(cx);
+    let top = t.m.content_top;
+    let mut out = Vec::new();
+    let status = match &s.avb {
+        None => l.pick(texts::local::AVB_READING).to_string(),
+        Some(Err(e)) => format!("{}: {e}", l.pick(texts::local::AVB_READ_FAILED)),
+        Some(Ok(st)) => format!(
+            "{}  ·  {}  ·  verity {}  verification {}",
+            st.partition,
+            if st.unlocked { l.pick(texts::local::AVB_UNLOCKED) } else { l.pick(texts::local::AVB_LOCKED) },
+            if st.verity { l.pick(texts::local::AVB_ON) } else { l.pick(texts::local::AVB_OFF) },
+            if st.verification { l.pick(texts::local::AVB_ON) } else { l.pick(texts::local::AVB_OFF) }
+        ),
+    };
+    let facts = widgets::list(&mut c, t, f, top, &[Row::new(status.as_str()).trail(Trail::None)]);
+    let mut y = facts.bottom + t.m.dp(10.0);
+    if matches!(s.avb.as_ref(), Some(Ok(_))) {
+        let verity = if s.avb_writable || !s.avb_verity {
+            Trail::Switch(s.avb_verity)
+        } else {
+            Trail::Value(l.pick(if s.avb_verity { texts::local::AVB_ON } else { texts::local::AVB_OFF }))
+        };
+        let verification = if (s.avb_writable && s.avb_verification_writable) || !s.avb_verification {
+            Trail::Switch(s.avb_verification)
+        } else {
+            Trail::Value(l.pick(if s.avb_verification { texts::local::AVB_ON } else { texts::local::AVB_OFF }))
+        };
+        let rows = [Row::new("dm-verity").trail(verity), Row::new(l.pick(texts::local::AVB_BOOT_VERIFICATION)).trail(verification)];
+        let switches = widgets::list(&mut c, t, f, y, &rows);
+        if s.avb_writable || !s.avb_verity {
+            out.push(Hit { rect: switches.rows[0], action: Action::Toggle(Switch::AvbVerity) });
+        }
+        if (s.avb_writable && s.avb_verification_writable) || !s.avb_verification {
+            out.push(Hit { rect: switches.rows[1], action: Action::Toggle(Switch::AvbVerification) });
+        }
+        y = switches.bottom;
+    }
+    if let Some(Ok(st)) = &s.avb
+        && (s.avb_verity != st.verity || s.avb_verification != st.verification)
+    {
+        let (label, danger) = confirm_label(Confirm::Avb, s);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::Avb) });
+        y = track.y + track.h;
+    }
+    if let Some(said) = &s.avb_notice {
+        let note = widgets::footnote(&mut c, t, f, y, said);
+        y = note;
+    }
+    let note = l.pick(if !s.avb_writable {
+        texts::local::AVB_UNSUPPORTED
+    } else if !s.avb_verification_writable {
+        texts::local::AVB_VERITY_ONLY
+    } else {
+        texts::local::AVB_NOTE
+    });
+    let y = widgets::footnote(&mut c, t, f, y, note);
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::local::AVB_CHECKS), top)
+}
+
+/// skyward-pudding's sharing controls, adapted to the recovery's settings.
+pub fn serve(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let folders = widgets::list(&mut c, t, f, top, &[
+        Row::new(l.pick(texts::local::SERVE_FOLDER)).icon(BLUE, Icon::Folder).subtitle(&s.file_serve_folder),
+    ]);
+    if s.wlan.is_some() && s.data.storage_open() {
+        out.extend(hits(&folders.rows, &[Action::ServePick]));
+    }
+    let mut row = Row::new(l.pick(texts::local::SERVE_START)).icon(BLUE, Icon::Wlan).trail(Trail::Switch(s.file_serve));
+    let waiting = if !s.data.storage_open() {
+        Some(l.pick(texts::decrypt::NEEDED))
+    } else if !s.online() {
+        Some(l.pick(texts::update::WLAN_FIRST))
+    } else { s.file_serve_error.as_deref() };
+    if let Some(why) = waiting { row = row.subtitle(why); }
+    let controls = widgets::list(&mut c, t, f, folders.bottom + t.m.card_gap, &[row]);
+    if s.wlan.is_some() { out.extend(hits(&controls.rows, &[Action::Toggle(Switch::FileServe)])); }
+    let mut y = controls.bottom;
+    if let Some(url) = &s.file_serve_url {
+        let count = s.file_serve_count.to_string();
+        let rows = widgets::list(&mut c, t, f, y + t.m.card_gap, &[
+            Row::new(l.pick(texts::local::SERVE_ADDRESS)).subtitle(url).trail(Trail::None),
+            Row::new(l.pick(texts::local::SERVE_REQUESTS)).trail(Trail::Text(&count)),
+        ]);
+        y = rows.bottom;
+    }
+    let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::local::WIRELESS_NOTE));
+    Frame::new(t, fit(c, t, y), out, l.pick(texts::local::WIRELESS_TRANSFER), top)
+}
+
+/// How long the screen stays on with nothing touched.
 pub fn screen_off(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = page(cx);
@@ -1973,7 +2112,6 @@ pub fn advanced(cx: &Ctx) -> Frame {
     let mut c = page(cx);
     let top = t.m.content_top;
     let tools = widgets::list(&mut c, t, f, top, &[
-        Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
         Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
         Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
         Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount),
@@ -1981,7 +2119,6 @@ pub fn advanced(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
     ]);
     let out = hits(&tools.rows, &[
-        Action::Open(Screen::Files),
         Action::Open(Screen::Terminal),
         Action::Open(Screen::Relabel),
         Action::Open(Screen::Filesystems),
@@ -2737,17 +2874,25 @@ pub fn files(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     // An entry picked to copy or move goes to the folder shown, from the
     // bar held at the bottom.
-    let dock = s.clip.as_ref().map(|clip| {
+    let dock = if s.module_selecting {
+        let (canvas, rects) = widgets::dock_bar(t, f, files::page(t), &[l.pick(texts::common::CANCEL)]);
+        Some(Dock { canvas, hits: hits(&rects, &[Action::ModuleCancel]) })
+    } else if s.file_serve_selecting {
+        let (canvas, rects) = widgets::dock_bar(t, f, files::page(t), &[l.pick(texts::common::CANCEL), l.pick(texts::local::SERVE_HERE)]);
+        Some(Dock { canvas, hits: hits(&rects, &[Action::ServeCancel, Action::ServeHere]) })
+    } else { s.clip.as_ref().map(|clip| {
         let go = l.pick(match clip.op {
             FileOp::Copy => texts::files::COPY_HERE,
             FileOp::Move => texts::files::MOVE_HERE,
         });
         let (canvas, rects) = widgets::dock_bar(t, f, files::page(t), &[l.pick(texts::common::CANCEL), go]);
         Dock { canvas, hits: hits(&rects, &[Action::Unpick, Action::Paste]) }
-    });
-    let button = Some((widgets::Glyph::Terminal, Action::TerminalHere));
+    }) };
+    let button = (!s.file_serve_selecting && !s.module_selecting).then_some((widgets::Glyph::Terminal, Action::TerminalHere));
     let root = l.pick(texts::files::ROOT);
-    Frame { dock, button, ..listing(cx, &s.files, root, None, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
+    let action = if s.file_serve_selecting { Action::ChooseServeEntry } else { Action::OpenEntry };
+    let title = l.pick(if s.module_selecting { texts::root_modules::PICK_HINT } else { texts::page::FILES });
+    Frame { dock, button, ..listing(cx, &s.files, root, None, l.pick(texts::files::NONE), action, title) }
 }
 
 /// A place's folders and the files in them that can be installed, to
@@ -2852,6 +2997,10 @@ pub fn file_info(cx: &Ctx) -> Frame {
         let image = Path::new(&e.name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("img"));
         rows.push(Row::new(l.pick(if image { texts::files::FLASH } else { texts::page::INSTALL })));
         acts.push(Action::InstallEntry);
+    }
+    if e.kind == FileKind::File && e.name.to_ascii_lowercase().ends_with(".zip") {
+        rows.push(Row::new(l.pick(texts::root_modules::INSTALL_ZIP)).icon(PURPLE, Icon::Layers));
+        acts.push(Action::InstallAsModule);
     }
     if e.kind == FileKind::File {
         rows.push(Row::new(l.pick(texts::files::EDIT)));

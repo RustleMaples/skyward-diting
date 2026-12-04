@@ -91,6 +91,18 @@ impl App {
         }
         let left = self.screen();
         match left {
+            Screen::ModuleInfo => self.state.module_confirm = false,
+            Screen::ModuleSearch => self.state.module_page = 0,
+            Screen::ModuleInstall => {
+                if self.state.module_job.as_ref().is_some_and(|j| j.running) {
+                    self.say(l.pick(texts::toast::back::WAIT), now);
+                    return fx;
+                }
+                self.state.module_job = None;
+            }
+            Screen::Files if self.state.module_selecting && self.state.files.path == "/sdcard" => {
+                return self.module_action(Action::ModuleCancel, now);
+            }
             Screen::Mount => self.state.mount_failure = None,
             // A slot picked and not switched to is put down.
             Screen::Slot => self.state.next_slot = None,
@@ -104,12 +116,16 @@ impl App {
                 self.state.system_pick = None;
                 self.state.asking_delete = false;
             }
+            Screen::Files if self.state.file_serve_selecting && self.state.files.path == "/sdcard" => {
+                return self.act(Action::ServeCancel, now);
+            }
             Screen::Files => {
                 if let Some(up) = self.state.files.up() {
                     return vec![Effect::ReadDir(up)];
                 }
                 // Leaving the file manager puts a picked entry down.
                 self.state.clip = None;
+                self.state.module_selecting = false;
             }
             Screen::Choose(place) => {
                 if let Some(up) = self.state.folder(Screen::Choose(place)).up() {
@@ -269,6 +285,7 @@ impl App {
         // coming back to the partitions after work on one, which may have
         // changed what it holds.
         match self.screen() {
+            Screen::Modules if self.state.data.storage_open() => fx.push(Effect::ReadModules),
             Screen::Restore => fx.push(self.find_backups()),
             Screen::Filesystem | Screen::Filesystems if left == Screen::PartWork => fx.push(Effect::ReadFilesystems),
             _ => {}
@@ -286,8 +303,15 @@ impl App {
     /// how it learns which control a user's screen lock is answered with.
     pub(super) fn arrive_at(&mut self, s: Screen) -> Vec<Effect> {
         match s {
+            Screen::Modules | Screen::ModuleInfo | Screen::ModuleInstall if self.state.data.storage_open() => vec![Effect::ReadModules],
+            Screen::ModuleSearch => {
+                self.state.layer = Layer::Letters;
+                self.state.module_page = 0;
+                Vec::new()
+            }
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
+            Screen::Avb => vec![Effect::ReadAvb],
             Screen::Slot | Screen::Reboot => vec![Effect::ReadSlots],
             Screen::Systems => vec![Effect::ReadSystems],
             Screen::Restore => vec![self.find_backups()],
@@ -459,7 +483,7 @@ mod tests {
             (Screen::Home, Screen::Backup),
             (Screen::Home, Screen::Restore),
             (Screen::Home, Screen::Advanced),
-            (Screen::Advanced, Screen::Files),
+            (Screen::Home, Screen::Files),
             (Screen::Advanced, Screen::Terminal),
             (Screen::Advanced, Screen::Logs),
             (Screen::Settings, Screen::Language),
